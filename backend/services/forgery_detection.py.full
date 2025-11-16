@@ -1,0 +1,511 @@
+import cv2
+import numpy as np
+from PIL import Image, ImageChops, ImageEnhance
+from typing import Dict, Tuple
+import logging
+from datetime import datetime
+import torch
+import torch.nn as nn
+
+logger = logging.getLogger(__name__)
+
+
+class ForgeryDetectionService:
+    """
+    Document forgery detection using multiple techniques:
+    - Error Level Analysis (ELA) for photo manipulation
+    - Metadata forensics
+    - Microtext analysis
+    - Frequency domain analysis
+    - Clone detection
+    """
+    
+    def __init__(self):
+        logger.info("ForgeryDetectionService initialized")
+    
+    def analyze_document(self, image: Image.Image, image_path: str = None) -> Dict:
+        """
+        Comprehensive forgery analysis
+        
+        Args:
+            image: PIL Image
+            image_path: Path to image file (for metadata analysis)
+            
+        Returns:
+            Forgery detection results
+        """
+        results = {
+            'is_authentic': True,
+            'confidence': 0.0,
+            'detections': {}
+        }
+        
+        # ELA Analysis
+        ela_result = self.error_level_analysis(image)
+        results['detections']['ela'] = ela_result
+        
+        # Metadata Analysis
+        if image_path:
+            metadata_result = self.analyze_metadata(image_path)
+            results['detections']['metadata'] = metadata_result
+        
+        # Frequency Domain Analysis
+        frequency_result = self.frequency_domain_analysis(image)
+        results['detections']['frequency'] = frequency_result
+        
+        # Clone Detection
+        clone_result = self.detect_cloning(image)
+        results['detections']['clone'] = clone_result
+        
+        # Noise Analysis
+        noise_result = self.analyze_noise_patterns(image)
+        results['detections']['noise'] = noise_result
+        
+        # Edge Inconsistency
+        edge_result = self.detect_edge_inconsistencies(image)
+        results['detections']['edges'] = edge_result
+        
+        # Calculate overall authenticity score
+        authenticity_score = self._calculate_authenticity_score(results['detections'])
+        results['confidence'] = authenticity_score
+        results['is_authentic'] = authenticity_score >= 0.6
+        
+        logger.info(f"Forgery analysis: authenticity={authenticity_score:.2f}")
+        
+        return results
+    
+    def error_level_analysis(self, image: Image.Image, quality: int = 90) -> Dict:
+        """
+        Error Level Analysis (ELA) - detects JPEG compression anomalies
+        Manipulated areas show different error levels than original areas
+        
+        Args:
+            image: PIL Image
+            quality: JPEG quality for comparison
+            
+        Returns:
+            ELA results
+        """
+        try:
+            # Save image at specified quality
+            import io
+            temp_buffer = io.BytesIO()
+            image.save(temp_buffer, 'JPEG', quality=quality)
+            temp_buffer.seek(0)
+            
+            # Reload compressed image
+            compressed = Image.open(temp_buffer)
+            
+            # Calculate difference
+            ela_im = ImageChops.difference(image, compressed)
+            
+            # Enhance to make differences more visible
+            extrema = ela_im.getextrema()
+            max_diff = max([ex[1] for ex in extrema])
+            
+            if max_diff == 0:
+                scale = 1
+            else:
+                scale = 255.0 / max_diff
+            
+            ela_im = ImageEnhance.Brightness(ela_im).enhance(scale)
+            
+            # Analyze ELA image
+            ela_array = np.array(ela_im)
+            
+            # Calculate statistics
+            mean_error = np.mean(ela_array)
+            std_error = np.std(ela_array)
+            max_error = np.max(ela_array)
+            
+            # High variation indicates potential manipulation
+            manipulation_score = min((std_error / 50) * (max_error / 255), 1.0)
+            
+            result = {
+                'mean_error_level': float(mean_error),
+                'std_error_level': float(std_error),
+                'max_error_level': float(max_error),
+                'manipulation_score': round(manipulation_score, 4),
+                'suspicious': manipulation_score > 0.5,
+                'description': 'High error level variation detected' if manipulation_score > 0.5 else 'Normal compression pattern'
+            }
+            
+            logger.info(f"ELA: manipulation_score={manipulation_score:.4f}")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"ELA error: {str(e)}")
+            return {'error': str(e), 'suspicious': False, 'manipulation_score': 0.0}
+    
+    def analyze_metadata(self, image_path: str) -> Dict:
+        """
+        Analyze image metadata for inconsistencies
+        
+        Args:
+            image_path: Path to image file
+            
+        Returns:
+            Metadata analysis results
+        """
+        try:
+            from PIL.ExifTags import TAGS
+            
+            image = Image.open(image_path)
+            exif_data = image._getexif()
+            
+            if not exif_data:
+                return {
+                    'has_metadata': False,
+                    'suspicious': True,
+                    'reason': 'No EXIF data found - may indicate manipulation'
+                }
+            
+            # Extract relevant metadata
+            metadata = {}
+            for tag_id, value in exif_data.items():
+                tag = TAGS.get(tag_id, tag_id)
+                metadata[tag] = str(value)
+            
+            # Check for suspicious indicators
+            suspicions = []
+            
+            # Check if editing software was used
+            software = metadata.get('Software', '')
+            if any(editor in software.lower() for editor in ['photoshop', 'gimp', 'paint']):
+                suspicions.append(f'Image edited with: {software}')
+            
+            # Check date/time consistency
+            date_original = metadata.get('DateTimeOriginal')
+            date_digitized = metadata.get('DateTimeDigitized')
+            
+            if date_original and date_digitized:
+                if date_original != date_digitized:
+                    suspicions.append('Creation and digitization dates differ')
+            
+            # Check for missing camera info (may indicate screenshot)
+            if 'Make' not in metadata or 'Model' not in metadata:
+                suspicions.append('Missing camera information')
+            
+            # GPS coordinate manipulation check
+            if 'GPSInfo' in metadata:
+                # Check if GPS coordinates make sense
+                pass  # Additional GPS validation can be added
+            
+            result = {
+                'has_metadata': True,
+                'metadata_fields': len(metadata),
+                'suspicious': len(suspicions) > 0,
+                'suspicions': suspicions,
+                'software_used': metadata.get('Software', 'Unknown'),
+                'camera_make': metadata.get('Make', 'Unknown'),
+                'camera_model': metadata.get('Model', 'Unknown'),
+                'date_taken': metadata.get('DateTimeOriginal', 'Unknown')
+            }
+            
+            logger.info(f"Metadata analysis: {len(suspicions)} suspicions found")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"Metadata analysis error: {str(e)}")
+            return {'error': str(e), 'suspicious': False}
+    
+    def frequency_domain_analysis(self, image: Image.Image) -> Dict:
+        """
+        Frequency domain analysis using DCT/FFT
+        Manipulated regions have different frequency characteristics
+        
+        Args:
+            image: PIL Image
+            
+        Returns:
+            Frequency analysis results
+        """
+        try:
+            # Convert to grayscale
+            img_array = np.array(image.convert('L'))
+            
+            # Apply 2D Fourier Transform
+            f_transform = np.fft.fft2(img_array)
+            f_shift = np.fft.fftshift(f_transform)
+            magnitude_spectrum = np.abs(f_shift)
+            
+            # Analyze frequency distribution
+            h, w = img_array.shape
+            center_h, center_w = h // 2, w // 2
+            
+            # Divide into quadrants
+            quad_size = min(h, w) // 4
+            
+            quadrants = [
+                magnitude_spectrum[center_h - quad_size:center_h, center_w - quad_size:center_w],
+                magnitude_spectrum[center_h - quad_size:center_h, center_w:center_w + quad_size],
+                magnitude_spectrum[center_h:center_h + quad_size, center_w - quad_size:center_w],
+                magnitude_spectrum[center_h:center_h + quad_size, center_w:center_w + quad_size]
+            ]
+            
+            # Calculate energy in each quadrant
+            energies = [np.sum(quad) for quad in quadrants]
+            
+            # Check for anomalies (uneven energy distribution)
+            mean_energy = np.mean(energies)
+            std_energy = np.std(energies)
+            
+            # High variance indicates potential splicing
+            anomaly_score = min(std_energy / (mean_energy + 1e-7), 1.0)
+            
+            result = {
+                'quadrant_energies': [float(e) for e in energies],
+                'energy_std': float(std_energy),
+                'anomaly_score': round(anomaly_score, 4),
+                'suspicious': anomaly_score > 0.3,
+                'description': 'Frequency distribution anomaly detected' if anomaly_score > 0.3 else 'Normal frequency distribution'
+            }
+            
+            logger.info(f"Frequency analysis: anomaly_score={anomaly_score:.4f}")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"Frequency analysis error: {str(e)}")
+            return {'error': str(e), 'suspicious': False, 'anomaly_score': 0.0}
+    
+    def detect_cloning(self, image: Image.Image) -> Dict:
+        """
+        Detect copy-move forgery (cloning)
+        
+        Args:
+            image: PIL Image
+            
+        Returns:
+            Clone detection results
+        """
+        try:
+            # Convert to OpenCV format
+            img_cv = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+            gray = cv2.cvtColor(img_cv, cv2.COLOR_BGR2GRAY)
+            
+            # Use ORB detector to find keypoints
+            orb = cv2.ORB_create(nfeatures=1000)
+            keypoints, descriptors = orb.detectAndCompute(gray, None)
+            
+            if descriptors is None or len(descriptors) < 2:
+                return {
+                    'cloning_detected': False,
+                    'similar_regions': 0,
+                    'confidence': 0.0
+                }
+            
+            # Use BFMatcher to find similar keypoints
+            bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+            matches = bf.match(descriptors, descriptors)
+            
+            # Filter matches (exclude self-matches)
+            similar_regions = 0
+            for match in matches:
+                if match.queryIdx != match.trainIdx:
+                    # Check distance between matched keypoints
+                    pt1 = keypoints[match.queryIdx].pt
+                    pt2 = keypoints[match.trainIdx].pt
+                    distance = np.sqrt((pt1[0] - pt2[0])**2 + (pt1[1] - pt2[1])**2)
+                    
+                    # If matched regions are far apart, it's suspicious
+                    if distance > 50 and match.distance < 30:
+                        similar_regions += 1
+            
+            # Calculate cloning score
+            cloning_score = min(similar_regions / 100, 1.0)
+            
+            result = {
+                'cloning_detected': cloning_score > 0.3,
+                'similar_regions': similar_regions,
+                'confidence': round(cloning_score, 4),
+                'description': f'Found {similar_regions} potentially cloned regions' if cloning_score > 0.3 else 'No cloning detected'
+            }
+            
+            logger.info(f"Clone detection: score={cloning_score:.4f}")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"Clone detection error: {str(e)}")
+            return {'error': str(e), 'cloning_detected': False, 'confidence': 0.0}
+    
+    def analyze_noise_patterns(self, image: Image.Image) -> Dict:
+        """
+        Analyze noise patterns for inconsistencies
+        Authentic images have consistent noise; manipulated areas show different noise
+        
+        Args:
+            image: PIL Image
+            
+        Returns:
+            Noise analysis results
+        """
+        try:
+            img_cv = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+            gray = cv2.cvtColor(img_cv, cv2.COLOR_BGR2GRAY)
+            
+            # Calculate noise using high-pass filter
+            blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+            noise = gray - blurred
+            
+            # Divide image into blocks
+            h, w = gray.shape
+            block_size = 32
+            noise_variances = []
+            
+            for i in range(0, h - block_size, block_size):
+                for j in range(0, w - block_size, block_size):
+                    block = noise[i:i+block_size, j:j+block_size]
+                    variance = np.var(block)
+                    noise_variances.append(variance)
+            
+            # Analyze variance distribution
+            mean_variance = np.mean(noise_variances)
+            std_variance = np.std(noise_variances)
+            
+            # High std indicates inconsistent noise (manipulation)
+            inconsistency_score = min(std_variance / (mean_variance + 1e-7), 1.0)
+            
+            result = {
+                'mean_noise_variance': float(mean_variance),
+                'std_noise_variance': float(std_variance),
+                'inconsistency_score': round(inconsistency_score, 4),
+                'suspicious': inconsistency_score > 0.5,
+                'description': 'Inconsistent noise patterns detected' if inconsistency_score > 0.5 else 'Consistent noise pattern'
+            }
+            
+            logger.info(f"Noise analysis: inconsistency={inconsistency_score:.4f}")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"Noise analysis error: {str(e)}")
+            return {'error': str(e), 'suspicious': False, 'inconsistency_score': 0.0}
+    
+    def detect_edge_inconsistencies(self, image: Image.Image) -> Dict:
+        """
+        Detect edge inconsistencies that may indicate splicing
+        
+        Args:
+            image: PIL Image
+            
+        Returns:
+            Edge analysis results
+        """
+        try:
+            img_cv = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+            gray = cv2.cvtColor(img_cv, cv2.COLOR_BGR2GRAY)
+            
+            # Apply Canny edge detection
+            edges = cv2.Canny(gray, 50, 150)
+            
+            # Analyze edge density in different regions
+            h, w = edges.shape
+            regions = 4
+            region_h, region_w = h // regions, w // regions
+            
+            edge_densities = []
+            for i in range(regions):
+                for j in range(regions):
+                    region = edges[i*region_h:(i+1)*region_h, j*region_w:(j+1)*region_w]
+                    density = np.sum(region > 0) / (region_h * region_w)
+                    edge_densities.append(density)
+            
+            # Calculate variance in edge density
+            mean_density = np.mean(edge_densities)
+            std_density = np.std(edge_densities)
+            
+            # High variance may indicate splicing
+            inconsistency_score = min(std_density / (mean_density + 1e-7), 1.0)
+            
+            result = {
+                'mean_edge_density': float(mean_density),
+                'std_edge_density': float(std_density),
+                'inconsistency_score': round(inconsistency_score, 4),
+                'suspicious': inconsistency_score > 0.6,
+                'description': 'Edge inconsistencies detected' if inconsistency_score > 0.6 else 'Consistent edge patterns'
+            }
+            
+            logger.info(f"Edge analysis: inconsistency={inconsistency_score:.4f}")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"Edge analysis error: {str(e)}")
+            return {'error': str(e), 'suspicious': False, 'inconsistency_score': 0.0}
+    
+    def _calculate_authenticity_score(self, detections: Dict) -> float:
+        """
+        Calculate overall authenticity score from all detections
+        
+        Args:
+            detections: Dictionary of all detection results
+            
+        Returns:
+            Authenticity score (0-1, higher = more authentic)
+        """
+        scores = []
+        weights = []
+        
+        # ELA (weight: 0.3)
+        if 'ela' in detections and not detections['ela'].get('error'):
+            ela_score = 1.0 - detections['ela'].get('manipulation_score', 0)
+            scores.append(ela_score)
+            weights.append(0.3)
+        
+        # Metadata (weight: 0.15)
+        if 'metadata' in detections and not detections['metadata'].get('error'):
+            metadata_score = 0.0 if detections['metadata'].get('suspicious', False) else 1.0
+            scores.append(metadata_score)
+            weights.append(0.15)
+        
+        # Frequency (weight: 0.25)
+        if 'frequency' in detections and not detections['frequency'].get('error'):
+            freq_score = 1.0 - detections['frequency'].get('anomaly_score', 0)
+            scores.append(freq_score)
+            weights.append(0.25)
+        
+        # Clone (weight: 0.2)
+        if 'clone' in detections and not detections['clone'].get('error'):
+            clone_score = 1.0 - detections['clone'].get('confidence', 0)
+            scores.append(clone_score)
+            weights.append(0.2)
+        
+        # Noise (weight: 0.05)
+        if 'noise' in detections and not detections['noise'].get('error'):
+            noise_score = 1.0 - detections['noise'].get('inconsistency_score', 0)
+            scores.append(noise_score)
+            weights.append(0.05)
+        
+        # Edges (weight: 0.05)
+        if 'edges' in detections and not detections['edges'].get('error'):
+            edge_score = 1.0 - detections['edges'].get('inconsistency_score', 0)
+            scores.append(edge_score)
+            weights.append(0.05)
+        
+        # Calculate weighted average
+        if len(scores) == 0:
+            return 0.5  # Neutral score if no detections completed
+        
+        # Normalize weights
+        total_weight = sum(weights)
+        normalized_weights = [w / total_weight for w in weights]
+        
+        # Calculate weighted score
+        authenticity_score = sum(s * w for s, w in zip(scores, normalized_weights))
+        
+        return round(authenticity_score, 4)
+
+
+# Singleton instance
+_forgery_detection_instance = None
+
+def get_forgery_detection_service() -> ForgeryDetectionService:
+    """Get or create ForgeryDetectionService singleton instance"""
+    global _forgery_detection_instance
+    if _forgery_detection_instance is None:
+        _forgery_detection_instance = ForgeryDetectionService()
+    return _forgery_detection_instance

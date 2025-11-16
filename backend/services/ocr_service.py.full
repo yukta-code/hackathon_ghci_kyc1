@@ -1,0 +1,360 @@
+import easyocr
+import cv2
+import numpy as np
+from PIL import Image
+from typing import Dict, List, Optional
+import re
+import logging
+from datetime import datetime
+
+logger = logging.getLogger(__name__)
+
+
+class OCRService:
+    """
+    OCR service using EasyOCR for extracting text from documents
+    Supports Aadhaar, Passport, and Driver's License
+    """
+    
+    def __init__(self, languages: List[str] = ['en', 'hi']):
+        """
+        Initialize OCR service
+        
+        Args:
+            languages: List of languages to support (English and Hindi for Indian documents)
+        """
+        self.reader = easyocr.Reader(languages, gpu=True if cv2.cuda.getCudaEnabledDeviceCount() > 0 else False)
+        logger.info(f"OCR Service initialized with languages: {languages}")
+    
+    def preprocess_image(self, image: Image.Image) -> np.ndarray:
+        """
+        Preprocess image for better OCR results
+        
+        Args:
+            image: PIL Image
+            
+        Returns:
+            Preprocessed numpy array
+        """
+        # Convert PIL to OpenCV format
+        img_array = np.array(image)
+        
+        # Convert to grayscale
+        if len(img_array.shape) == 3:
+            gray = cv2.cvtColor(img_array, cv2.COLOR_RGB2GRAY)
+        else:
+            gray = img_array
+        
+        # Apply denoising
+        denoised = cv2.fastNlMeansDenoising(gray)
+        
+        # Apply adaptive thresholding
+        thresh = cv2.adaptiveThreshold(
+            denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, 
+            cv2.THRESH_BINARY, 11, 2
+        )
+        
+        # Deskew if needed
+        thresh = self._deskew(thresh)
+        
+        return thresh
+    
+    def _deskew(self, image: np.ndarray) -> np.ndarray:
+        """Correct image skew"""
+        coords = np.column_stack(np.where(image > 0))
+        if len(coords) == 0:
+            return image
+        
+        angle = cv2.minAreaRect(coords)[-1]
+        
+        if angle < -45:
+            angle = -(90 + angle)
+        else:
+            angle = -angle
+        
+        # Only correct if skew is significant
+        if abs(angle) > 0.5:
+            (h, w) = image.shape[:2]
+            center = (w // 2, h // 2)
+            M = cv2.getRotationMatrix2D(center, angle, 1.0)
+            image = cv2.warpAffine(
+                image, M, (w, h),
+                flags=cv2.INTER_CUBIC,
+                borderMode=cv2.BORDER_REPLICATE
+            )
+        
+        return image
+    
+    def extract_text(self, image: Image.Image) -> List[Dict]:
+        """
+        Extract all text from image
+        
+        Args:
+            image: PIL Image
+            
+        Returns:
+            List of detected text with bounding boxes and confidence
+        """
+        try:
+            # Preprocess image
+            processed_img = self.preprocess_image(image)
+            
+            # Perform OCR
+            results = self.reader.readtext(processed_img)
+            
+            # Format results
+            extracted_data = []
+            for bbox, text, confidence in results:
+                extracted_data.append({
+                    'text': text.strip(),
+                    'confidence': round(confidence, 4),
+                    'bbox': bbox
+                })
+            
+            logger.info(f"Extracted {len(extracted_data)} text elements")
+            return extracted_data
+            
+        except Exception as e:
+            logger.error(f"OCR extraction error: {str(e)}")
+            raise
+    
+    def extract_aadhaar_fields(self, image: Image.Image) -> Dict:
+        """
+        Extract specific fields from Aadhaar card
+        
+        Returns:
+            Dictionary with Aadhaar-specific fields
+        """
+        text_data = self.extract_text(image)
+        all_text = ' '.join([item['text'] for item in text_data])
+        
+        fields = {
+            'document_type': 'aadhaar',
+            'name': None,
+            'aadhaar_number': None,
+            'dob': None,
+            'gender': None,
+            'address': None
+        }
+        
+        # Extract Aadhaar number (12 digits, often in groups of 4)
+        aadhaar_pattern = r'\b\d{4}\s?\d{4}\s?\d{4}\b'
+        aadhaar_match = re.search(aadhaar_pattern, all_text)
+        if aadhaar_match:
+            fields['aadhaar_number'] = aadhaar_match.group().replace(' ', '')
+        
+        # Extract DOB (various formats)
+        dob_patterns = [
+            r'\b\d{2}[/-]\d{2}[/-]\d{4}\b',
+            r'\b\d{2}\s+\w+\s+\d{4}\b'
+        ]
+        for pattern in dob_patterns:
+            dob_match = re.search(pattern, all_text)
+            if dob_match:
+                fields['dob'] = dob_match.group()
+                break
+        
+        # Extract gender
+        if 'male' in all_text.lower():
+            fields['gender'] = 'Male' if 'female' not in all_text.lower() else 'Female'
+        
+        # Extract name (usually first line after filtering out headers)
+        text_lines = [item['text'] for item in text_data if len(item['text']) > 3]
+        for line in text_lines:
+            if not re.search(r'\d', line) and len(line.split()) >= 2:
+                fields['name'] = line
+                break
+        
+        # Extract address (usually multiple lines)
+        address_keywords = ['address', 'house', 'street', 'village', 'city', 'pin']
+        address_lines = []
+        for item in text_data:
+            text_lower = item['text'].lower()
+            if any(keyword in text_lower for keyword in address_keywords) or re.search(r'\d{6}', item['text']):
+                address_lines.append(item['text'])
+        
+        if address_lines:
+            fields['address'] = ', '.join(address_lines)
+        
+        logger.info(f"Extracted Aadhaar fields: {fields}")
+        return fields
+    
+    def extract_passport_fields(self, image: Image.Image) -> Dict:
+        """
+        Extract specific fields from Passport
+        
+        Returns:
+            Dictionary with Passport-specific fields
+        """
+        text_data = self.extract_text(image)
+        all_text = ' '.join([item['text'] for item in text_data])
+        
+        fields = {
+            'document_type': 'passport',
+            'passport_number': None,
+            'name': None,
+            'surname': None,
+            'given_names': None,
+            'dob': None,
+            'gender': None,
+            'nationality': None,
+            'issue_date': None,
+            'expiry_date': None,
+            'place_of_birth': None,
+            'mrz_line1': None,
+            'mrz_line2': None
+        }
+        
+        # Extract passport number (format: A-Z followed by 7 digits)
+        passport_pattern = r'\b[A-Z]\d{7}\b'
+        passport_match = re.search(passport_pattern, all_text)
+        if passport_match:
+            fields['passport_number'] = passport_match.group()
+        
+        # Extract dates
+        date_pattern = r'\b\d{2}[/-]\d{2}[/-]\d{4}\b'
+        dates = re.findall(date_pattern, all_text)
+        if len(dates) >= 3:
+            fields['dob'] = dates[0]
+            fields['issue_date'] = dates[1]
+            fields['expiry_date'] = dates[2]
+        
+        # Extract gender
+        gender_match = re.search(r'\b(M|F|MALE|FEMALE)\b', all_text, re.IGNORECASE)
+        if gender_match:
+            gender = gender_match.group().upper()
+            fields['gender'] = 'Male' if gender in ['M', 'MALE'] else 'Female'
+        
+        # Extract nationality
+        if 'INDIAN' in all_text.upper() or 'IND' in all_text:
+            fields['nationality'] = 'Indian'
+        
+        # Extract MRZ (Machine Readable Zone) - last two lines of passport
+        text_lines = [item['text'] for item in text_data]
+        mrz_candidates = [line for line in text_lines if len(line) > 30 and line.replace('<', '').isalnum()]
+        if len(mrz_candidates) >= 2:
+            fields['mrz_line1'] = mrz_candidates[-2]
+            fields['mrz_line2'] = mrz_candidates[-1]
+        
+        logger.info(f"Extracted Passport fields: {fields}")
+        return fields
+    
+    def extract_drivers_license_fields(self, image: Image.Image) -> Dict:
+        """
+        Extract specific fields from Driver's License
+        
+        Returns:
+            Dictionary with DL-specific fields
+        """
+        text_data = self.extract_text(image)
+        all_text = ' '.join([item['text'] for item in text_data])
+        
+        fields = {
+            'document_type': 'drivers_license',
+            'license_number': None,
+            'name': None,
+            'dob': None,
+            'issue_date': None,
+            'expiry_date': None,
+            'address': None,
+            'blood_group': None,
+            'vehicle_classes': None
+        }
+        
+        # Extract DL number (state-specific formats)
+        dl_patterns = [
+            r'\b[A-Z]{2}\d{13}\b',  # Standard format: AA0120110012345
+            r'\b[A-Z]{2}-\d{13}\b'
+        ]
+        for pattern in dl_patterns:
+            dl_match = re.search(pattern, all_text)
+            if dl_match:
+                fields['license_number'] = dl_match.group()
+                break
+        
+        # Extract dates
+        date_pattern = r'\b\d{2}[/-]\d{2}[/-]\d{4}\b'
+        dates = re.findall(date_pattern, all_text)
+        if len(dates) >= 3:
+            fields['dob'] = dates[0]
+            fields['issue_date'] = dates[1]
+            fields['expiry_date'] = dates[2]
+        
+        # Extract blood group
+        blood_group_match = re.search(r'\b(A|B|AB|O)[+-]\b', all_text)
+        if blood_group_match:
+            fields['blood_group'] = blood_group_match.group()
+        
+        # Extract vehicle classes
+        vehicle_classes = re.findall(r'\b(LMV|MCWG|MCWOG|HMV|LMV-NT|TRANS)\b', all_text)
+        if vehicle_classes:
+            fields['vehicle_classes'] = ', '.join(set(vehicle_classes))
+        
+        logger.info(f"Extracted Driver's License fields: {fields}")
+        return fields
+    
+    def extract_fields_by_document_type(self, image: Image.Image, document_type: str) -> Dict:
+        """
+        Extract fields based on document type
+        
+        Args:
+            image: PIL Image
+            document_type: 'aadhaar', 'passport', or 'drivers_license'
+            
+        Returns:
+            Extracted fields dictionary
+        """
+        if document_type == 'aadhaar':
+            return self.extract_aadhaar_fields(image)
+        elif document_type == 'passport':
+            return self.extract_passport_fields(image)
+        elif document_type == 'drivers_license':
+            return self.extract_drivers_license_fields(image)
+        else:
+            # Generic extraction
+            text_data = self.extract_text(image)
+            return {
+                'document_type': 'unknown',
+                'raw_text': ' '.join([item['text'] for item in text_data]),
+                'text_elements': text_data
+            }
+    
+    def validate_extraction_quality(self, fields: Dict) -> Dict:
+        """
+        Validate the quality of extracted fields
+        
+        Returns:
+            Validation results with quality score
+        """
+        required_fields = {
+            'aadhaar': ['name', 'aadhaar_number', 'dob'],
+            'passport': ['name', 'passport_number', 'dob'],
+            'drivers_license': ['name', 'license_number', 'dob']
+        }
+        
+        doc_type = fields.get('document_type')
+        if doc_type not in required_fields:
+            return {'quality_score': 0, 'is_valid': False, 'missing_fields': []}
+        
+        required = required_fields[doc_type]
+        missing = [field for field in required if not fields.get(field)]
+        extracted_count = len(required) - len(missing)
+        quality_score = (extracted_count / len(required)) * 100
+        
+        return {
+            'quality_score': round(quality_score, 2),
+            'is_valid': quality_score >= 70,
+            'missing_fields': missing,
+            'completeness': f"{extracted_count}/{len(required)} fields extracted"
+        }
+
+
+# Singleton instance
+_ocr_service_instance = None
+
+def get_ocr_service() -> OCRService:
+    """Get or create OCRService singleton instance"""
+    global _ocr_service_instance
+    if _ocr_service_instance is None:
+        _ocr_service_instance = OCRService()
+    return _ocr_service_instance

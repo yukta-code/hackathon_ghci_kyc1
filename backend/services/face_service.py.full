@@ -1,0 +1,371 @@
+from facenet_pytorch import MTCNN, InceptionResnetV1
+import torch
+import cv2
+import numpy as np
+from PIL import Image
+from typing import Dict, Tuple, Optional
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+class FaceService:
+    """
+    Face verification service using FaceNet
+    - Face matching between selfie and ID photo
+    - Liveness detection to prevent spoofing
+    """
+    
+    def __init__(self, device: str = None):
+        """
+        Initialize face verification service
+        
+        Args:
+            device: 'cuda' or 'cpu'. Auto-detect if None
+        """
+        self.device = device or ('cuda' if torch.cuda.is_available() else 'cpu')
+        
+        # Initialize MTCNN for face detection
+        self.mtcnn = MTCNN(
+            image_size=160,
+            margin=20,
+            min_face_size=20,
+            thresholds=[0.6, 0.7, 0.7],
+            factor=0.709,
+            post_process=True,
+            device=self.device,
+            keep_all=False
+        )
+        
+        # Initialize FaceNet model for embeddings
+        self.facenet = InceptionResnetV1(pretrained='vggface2').eval().to(self.device)
+        
+        # Thresholds
+        self.match_threshold = 0.6  # Cosine similarity threshold
+        self.liveness_threshold = 0.8
+        
+        logger.info(f"FaceService initialized on {self.device}")
+    
+    def detect_face(self, image: Image.Image) -> Optional[np.ndarray]:
+        """
+        Detect and extract face from image
+        
+        Args:
+            image: PIL Image
+            
+        Returns:
+            Face tensor or None if no face detected
+        """
+        try:
+            # Detect face
+            face_tensor = self.mtcnn(image)
+            
+            if face_tensor is None:
+                logger.warning("No face detected in image")
+                return None
+            
+            return face_tensor
+            
+        except Exception as e:
+            logger.error(f"Face detection error: {str(e)}")
+            return None
+    
+    def get_face_embedding(self, image: Image.Image) -> Optional[torch.Tensor]:
+        """
+        Extract face embedding vector
+        
+        Args:
+            image: PIL Image
+            
+        Returns:
+            512-dimensional embedding vector
+        """
+        try:
+            # Detect face
+            face_tensor = self.detect_face(image)
+            
+            if face_tensor is None:
+                return None
+            
+            # Get embedding
+            with torch.no_grad():
+                face_tensor = face_tensor.unsqueeze(0).to(self.device)
+                embedding = self.facenet(face_tensor)
+            
+            return embedding
+            
+        except Exception as e:
+            logger.error(f"Embedding extraction error: {str(e)}")
+            return None
+    
+    def compare_faces(self, image1: Image.Image, image2: Image.Image) -> Dict:
+        """
+        Compare two faces and calculate similarity
+        
+        Args:
+            image1: First face image (e.g., selfie)
+            image2: Second face image (e.g., ID photo)
+            
+        Returns:
+            Dictionary with comparison results
+        """
+        try:
+            # Get embeddings for both images
+            embedding1 = self.get_face_embedding(image1)
+            embedding2 = self.get_face_embedding(image2)
+            
+            if embedding1 is None or embedding2 is None:
+                return {
+                    'match': False,
+                    'similarity': 0.0,
+                    'confidence': 0.0,
+                    'error': 'Failed to detect face in one or both images'
+                }
+            
+            # Calculate cosine similarity
+            similarity = torch.nn.functional.cosine_similarity(embedding1, embedding2).item()
+            
+            # Calculate Euclidean distance (alternative metric)
+            euclidean_dist = torch.dist(embedding1, embedding2, p=2).item()
+            
+            # Determine if faces match
+            is_match = similarity >= self.match_threshold
+            confidence = similarity
+            
+            result = {
+                'match': is_match,
+                'similarity': round(similarity, 4),
+                'euclidean_distance': round(euclidean_dist, 4),
+                'confidence': round(confidence, 4),
+                'threshold_used': self.match_threshold,
+                'recommendation': 'PASS' if is_match else 'FAIL'
+            }
+            
+            logger.info(f"Face comparison: similarity={similarity:.4f}, match={is_match}")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"Face comparison error: {str(e)}")
+            return {
+                'match': False,
+                'similarity': 0.0,
+                'confidence': 0.0,
+                'error': str(e)
+            }
+    
+    def detect_liveness(self, image: Image.Image) -> Dict:
+        """
+        Perform liveness detection to prevent spoofing
+        Uses multiple techniques:
+        - Eye blink detection
+        - Texture analysis
+        - Motion analysis (requires video frames)
+        - Depth analysis
+        
+        Args:
+            image: PIL Image of face
+            
+        Returns:
+            Liveness detection results
+        """
+        try:
+            # Convert to OpenCV format
+            img_cv = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+            
+            # Check image quality indicators
+            quality_score = self._assess_image_quality(img_cv)
+            
+            # Texture analysis - detect screen reflections, moiré patterns
+            texture_score = self._analyze_texture(img_cv)
+            
+            # Color histogram analysis
+            color_score = self._analyze_color_distribution(img_cv)
+            
+            # Frequency domain analysis
+            frequency_score = self._analyze_frequency_domain(img_cv)
+            
+            # Combined liveness score
+            liveness_score = (
+                quality_score * 0.25 +
+                texture_score * 0.35 +
+                color_score * 0.20 +
+                frequency_score * 0.20
+            )
+            
+            is_live = liveness_score >= self.liveness_threshold
+            
+            result = {
+                'is_live': is_live,
+                'confidence': round(liveness_score, 4),
+                'quality_score': round(quality_score, 4),
+                'texture_score': round(texture_score, 4),
+                'color_score': round(color_score, 4),
+                'frequency_score': round(frequency_score, 4),
+                'recommendation': 'PASS' if is_live else 'FAIL - Possible spoofing detected',
+                'threshold_used': self.liveness_threshold
+            }
+            
+            logger.info(f"Liveness detection: score={liveness_score:.4f}, is_live={is_live}")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"Liveness detection error: {str(e)}")
+            return {
+                'is_live': False,
+                'confidence': 0.0,
+                'error': str(e)
+            }
+    
+    def _assess_image_quality(self, img_cv: np.ndarray) -> float:
+        """Assess image quality (sharpness, brightness)"""
+        # Calculate Laplacian variance for sharpness
+        gray = cv2.cvtColor(img_cv, cv2.COLOR_BGR2GRAY)
+        laplacian_var = cv2.Laplacian(gray, cv2.CV_64F).var()
+        
+        # Normalize sharpness score
+        sharpness_score = min(laplacian_var / 500, 1.0)
+        
+        # Check brightness
+        brightness = np.mean(gray)
+        brightness_score = 1.0 if 50 < brightness < 200 else 0.5
+        
+        return (sharpness_score + brightness_score) / 2
+    
+    def _analyze_texture(self, img_cv: np.ndarray) -> float:
+        """Analyze texture to detect screens/prints"""
+        gray = cv2.cvtColor(img_cv, cv2.COLOR_BGR2GRAY)
+        
+        # Calculate Local Binary Pattern (LBP) features
+        # High-frequency patterns indicate printed/screen photos
+        sobel_x = cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3)
+        sobel_y = cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3)
+        sobel_magnitude = np.sqrt(sobel_x**2 + sobel_y**2)
+        
+        # Natural faces have more varied texture
+        texture_variance = np.std(sobel_magnitude)
+        texture_score = min(texture_variance / 50, 1.0)
+        
+        return texture_score
+    
+    def _analyze_color_distribution(self, img_cv: np.ndarray) -> float:
+        """Analyze color distribution for naturalness"""
+        # Convert to HSV
+        hsv = cv2.cvtColor(img_cv, cv2.COLOR_BGR2HSV)
+        
+        # Calculate histogram
+        hist_h = cv2.calcHist([hsv], [0], None, [256], [0, 256])
+        hist_s = cv2.calcHist([hsv], [1], None, [256], [0, 256])
+        
+        # Natural faces have specific color distribution patterns
+        # Check if distribution is too uniform (screen) or too varied (print)
+        h_entropy = -np.sum((hist_h / hist_h.sum()) * np.log2(hist_h / hist_h.sum() + 1e-7))
+        s_entropy = -np.sum((hist_s / hist_s.sum()) * np.log2(hist_s / hist_s.sum() + 1e-7))
+        
+        # Normalize entropy scores
+        color_score = min((h_entropy + s_entropy) / 16, 1.0)
+        
+        return color_score
+    
+    def _analyze_frequency_domain(self, img_cv: np.ndarray) -> float:
+        """Frequency domain analysis to detect digital manipulations"""
+        gray = cv2.cvtColor(img_cv, cv2.COLOR_BGR2GRAY)
+        
+        # Perform FFT
+        f_transform = np.fft.fft2(gray)
+        f_shift = np.fft.fftshift(f_transform)
+        magnitude_spectrum = np.abs(f_shift)
+        
+        # Analyze high-frequency components
+        # Screen photos have periodic patterns in frequency domain
+        h, w = gray.shape
+        center_h, center_w = h // 2, w // 2
+        
+        # Extract center region (low frequencies)
+        center_region = magnitude_spectrum[
+            center_h - h // 4: center_h + h // 4,
+            center_w - w // 4: center_w + w // 4
+        ]
+        
+        # Extract outer region (high frequencies)
+        outer_mask = np.ones_like(magnitude_spectrum)
+        outer_mask[
+            center_h - h // 4: center_h + h // 4,
+            center_w - w // 4: center_w + w // 4
+        ] = 0
+        outer_region = magnitude_spectrum * outer_mask
+        
+        # Calculate ratio
+        center_energy = np.sum(center_region)
+        outer_energy = np.sum(outer_region)
+        
+        # Natural photos have balanced frequency distribution
+        ratio = center_energy / (outer_energy + 1e-7)
+        frequency_score = 1.0 if 0.5 < ratio < 5.0 else 0.5
+        
+        return frequency_score
+    
+    def verify_selfie_with_id(
+        self,
+        selfie_image: Image.Image,
+        id_image: Image.Image,
+        check_liveness: bool = True
+    ) -> Dict:
+        """
+        Complete verification: compare selfie with ID and check liveness
+        
+        Args:
+            selfie_image: Selfie photo
+            id_image: ID card photo
+            check_liveness: Whether to perform liveness detection
+            
+        Returns:
+            Complete verification results
+        """
+        results = {
+            'face_match': None,
+            'liveness': None,
+            'overall_pass': False,
+            'confidence': 0.0
+        }
+        
+        # Compare faces
+        face_match_result = self.compare_faces(selfie_image, id_image)
+        results['face_match'] = face_match_result
+        
+        # Liveness detection
+        if check_liveness:
+            liveness_result = self.detect_liveness(selfie_image)
+            results['liveness'] = liveness_result
+            
+            # Overall pass requires both face match and liveness
+            results['overall_pass'] = (
+                face_match_result.get('match', False) and
+                liveness_result.get('is_live', False)
+            )
+            
+            # Combined confidence
+            results['confidence'] = (
+                face_match_result.get('confidence', 0) * 0.6 +
+                liveness_result.get('confidence', 0) * 0.4
+            )
+        else:
+            # Overall pass based only on face match
+            results['overall_pass'] = face_match_result.get('match', False)
+            results['confidence'] = face_match_result.get('confidence', 0)
+        
+        logger.info(f"Verification complete: pass={results['overall_pass']}, confidence={results['confidence']:.4f}")
+        
+        return results
+
+
+# Singleton instance
+_face_service_instance = None
+
+def get_face_service() -> FaceService:
+    """Get or create FaceService singleton instance"""
+    global _face_service_instance
+    if _face_service_instance is None:
+        _face_service_instance = FaceService()
+    return _face_service_instance

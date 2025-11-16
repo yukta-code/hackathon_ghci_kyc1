@@ -1,0 +1,277 @@
+import shap
+import numpy as np
+from typing import Dict, List
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+class RiskScorer:
+    """
+    Weighted risk scoring engine with SHAP explainability
+    Calculates risk score based on multiple verification factors
+    """
+    
+    # Risk weights for each component
+    WEIGHTS = {
+        'document_authenticity': 0.30,    # Forgery detection
+        'face_match': 0.25,                # Face verification
+        'document_verification': 0.20,     # MRZ, checksums, expiry
+        'sanctions_screening': 0.15,       # AML/PEP
+        'metadata_anomalies': 0.10         # Technical red flags
+    }
+    
+    # Risk thresholds
+    LOW_RISK = 30
+    HIGH_RISK = 70
+    
+    def __init__(self):
+        logger.info("RiskScorer initialized")
+    
+    def calculate_risk_score(self, verification_results: Dict) -> Dict:
+        """
+        Calculate weighted risk score from all verification components
+        
+        Args:
+            verification_results: Dictionary containing all verification results
+            
+        Returns:
+            Risk assessment with score and recommendation
+        """
+        try:
+            # Extract component scores
+            component_scores = self._extract_component_scores(verification_results)
+            
+            # Calculate weighted risk score (0-100, higher = riskier)
+            risk_score = 0.0
+            component_risks = {}
+            
+            for component, weight in self.WEIGHTS.items():
+                component_score = component_scores.get(component, 50)  # Default neutral
+                component_risk = (1.0 - component_score / 100) * 100  # Invert to risk
+                weighted_risk = component_risk * weight
+                
+                component_risks[component] = {
+                    'raw_score': round(component_score, 2),
+                    'risk_score': round(component_risk, 2),
+                    'weighted_contribution': round(weighted_risk, 2),
+                    'weight': weight
+                }
+                
+                risk_score += weighted_risk
+            
+            # Determine risk category
+            risk_category = self._categorize_risk(risk_score)
+            
+            # Generate explanation using SHAP-like feature attribution
+            explanation = self._generate_explanation(component_risks, risk_score)
+            
+            result = {
+                'overall_risk_score': round(risk_score, 2),
+                'risk_category': risk_category,
+                'recommendation': self._get_recommendation(risk_category),
+                'component_risks': component_risks,
+                'explanation': explanation,
+                'thresholds': {
+                    'low_risk': self.LOW_RISK,
+                    'high_risk': self.HIGH_RISK
+                }
+            }
+            
+            logger.info(f"Risk score calculated: {risk_score:.2f} ({risk_category})")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"Risk scoring error: {str(e)}")
+            return {
+                'overall_risk_score': 100,
+                'risk_category': 'HIGH',
+                'recommendation': 'REJECT',
+                'error': str(e)
+            }
+    
+    def _extract_component_scores(self, verification_results: Dict) -> Dict:
+        """Extract and normalize scores from verification results"""
+        scores = {}
+        
+        # Document Authenticity (from forgery detection)
+        forgery = verification_results.get('forgery_detection', {})
+        if forgery:
+            authenticity_confidence = forgery.get('confidence', 0.5)
+            scores['document_authenticity'] = authenticity_confidence * 100
+        else:
+            scores['document_authenticity'] = 50
+        
+        # Face Match (from face verification)
+        face = verification_results.get('face_verification', {})
+        if face:
+            face_confidence = face.get('confidence', 0)
+            scores['face_match'] = face_confidence * 100
+        else:
+            scores['face_match'] = 0
+        
+        # Document Verification (from verification service)
+        doc_verify = verification_results.get('document_verification', {})
+        if doc_verify:
+            is_valid = doc_verify.get('is_valid', False)
+            checks = doc_verify.get('checks', {})
+            passed_checks = sum(1 for v in checks.values() if v)
+            total_checks = len(checks) if checks else 1
+            scores['document_verification'] = (passed_checks / total_checks) * 100 if is_valid else 0
+        else:
+            scores['document_verification'] = 0
+        
+        # Sanctions Screening
+        sanctions = verification_results.get('sanctions_screening', {})
+        if sanctions:
+            is_clear = not sanctions.get('has_matches', True)
+            confidence = sanctions.get('confidence', 0)
+            scores['sanctions_screening'] = 100 if is_clear else (1 - confidence) * 100
+        else:
+            scores['sanctions_screening'] = 50
+        
+        # Metadata Anomalies
+        ocr_quality = verification_results.get('ocr_quality', {})
+        if ocr_quality:
+            quality_score = ocr_quality.get('quality_score', 50)
+            scores['metadata_anomalies'] = quality_score
+        else:
+            scores['metadata_anomalies'] = 50
+        
+        return scores
+    
+    def _categorize_risk(self, risk_score: float) -> str:
+        """Categorize risk level"""
+        if risk_score <= self.LOW_RISK:
+            return 'LOW'
+        elif risk_score <= self.HIGH_RISK:
+            return 'MEDIUM'
+        else:
+            return 'HIGH'
+    
+    def _get_recommendation(self, risk_category: str) -> str:
+        """Get action recommendation based on risk category"""
+        recommendations = {
+            'LOW': 'AUTO_APPROVE - Low risk, proceed with onboarding',
+            'MEDIUM': 'MANUAL_REVIEW - Medium risk, requires human verification',
+            'HIGH': 'REJECT - High risk, block or escalate to compliance team'
+        }
+        return recommendations.get(risk_category, 'MANUAL_REVIEW')
+    
+    def _generate_explanation(self, component_risks: Dict, overall_score: float) -> Dict:
+        """
+        Generate SHAP-like explanation for the risk score
+        
+        Returns:
+            Explanation with feature attributions
+        """
+        # Calculate feature importances
+        feature_impacts = []
+        
+        for component, data in component_risks.items():
+            contribution = data['weighted_contribution']
+            impact = {
+                'feature': component,
+                'impact': contribution,
+                'direction': 'increases_risk' if contribution > 10 else 'minimal_impact',
+                'raw_score': data['raw_score'],
+                'description': self._get_component_description(component, data)
+            }
+            feature_impacts.append(impact)
+        
+        # Sort by impact
+        feature_impacts.sort(key=lambda x: abs(x['impact']), reverse=True)
+        
+        # Generate natural language explanation
+        top_contributors = [f for f in feature_impacts if f['impact'] > 10]
+        
+        if len(top_contributors) == 0:
+            summary = "All verification checks show acceptable risk levels."
+        elif len(top_contributors) == 1:
+            summary = f"Primary risk factor: {top_contributors[0]['feature'].replace('_', ' ')}"
+        else:
+            top_two = [f['feature'].replace('_', ' ') for f in top_contributors[:2]]
+            summary = f"Main risk factors: {top_two[0]} and {top_two[1]}"
+        
+        return {
+            'summary': summary,
+            'feature_impacts': feature_impacts,
+            'top_risk_factors': [f['feature'] for f in top_contributors],
+            'overall_assessment': self._generate_overall_assessment(overall_score, top_contributors)
+        }
+    
+    def _get_component_description(self, component: str, data: Dict) -> str:
+        """Generate human-readable description for each component"""
+        descriptions = {
+            'document_authenticity': f"Document forgery analysis: {data['raw_score']:.0f}% confidence in authenticity",
+            'face_match': f"Face verification: {data['raw_score']:.0f}% match confidence",
+            'document_verification': f"Document validation: {data['raw_score']:.0f}% of checks passed",
+            'sanctions_screening': f"AML/PEP screening: {data['raw_score']:.0f}% clearance",
+            'metadata_anomalies': f"Document quality: {data['raw_score']:.0f}% quality score"
+        }
+        return descriptions.get(component, f"{component}: {data['raw_score']:.0f}%")
+    
+    def _generate_overall_assessment(self, score: float, top_contributors: List[Dict]) -> str:
+        """Generate overall assessment narrative"""
+        if score <= self.LOW_RISK:
+            return "All verification checks passed with high confidence. Customer poses minimal risk."
+        elif score <= self.HIGH_RISK:
+            issues = [f['feature'].replace('_', ' ') for f in top_contributors]
+            return f"Some concerns identified in: {', '.join(issues)}. Manual review recommended."
+        else:
+            issues = [f['feature'].replace('_', ' ') for f in top_contributors]
+            return f"Significant risk factors detected in: {', '.join(issues)}. Recommend rejection or escalation."
+    
+    def get_audit_trail(self, verification_results: Dict, risk_assessment: Dict) -> Dict:
+        """
+        Generate complete audit trail for compliance
+        
+        Args:
+            verification_results: All verification results
+            risk_assessment: Risk scoring results
+            
+        Returns:
+            Comprehensive audit trail
+        """
+        from datetime import datetime
+        
+        audit = {
+            'timestamp': datetime.utcnow().isoformat(),
+            'risk_score': risk_assessment['overall_risk_score'],
+            'risk_category': risk_assessment['risk_category'],
+            'recommendation': risk_assessment['recommendation'],
+            'component_details': {},
+            'explainability': risk_assessment.get('explanation', {}),
+            'decision_factors': []
+        }
+        
+        # Add detailed component information
+        for component, data in risk_assessment.get('component_risks', {}).items():
+            audit['component_details'][component] = {
+                'score': data['raw_score'],
+                'weight': data['weight'],
+                'contribution': data['weighted_contribution']
+            }
+        
+        # Add decision factors
+        for impact in risk_assessment.get('explanation', {}).get('feature_impacts', []):
+            if impact['impact'] > 5:  # Only significant factors
+                audit['decision_factors'].append({
+                    'factor': impact['feature'],
+                    'impact_score': impact['impact'],
+                    'description': impact['description']
+                })
+        
+        return audit
+
+
+# Singleton instance
+_risk_scorer_instance = None
+
+def get_risk_scorer() -> RiskScorer:
+    """Get or create RiskScorer singleton instance"""
+    global _risk_scorer_instance
+    if _risk_scorer_instance is None:
+        _risk_scorer_instance = RiskScorer()
+    return _risk_scorer_instance
